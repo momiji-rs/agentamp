@@ -20,6 +20,17 @@ fn queue_of(n: usize) -> Queue {
     queue
 }
 
+/// Repeated requests for one page between changes to the queue.
+fn stretch(c: &mut Criterion) {
+    let mut group = c.benchmark_group("queue/stretch");
+    for n in SIZES {
+        let queue = queue_of(n);
+        group.bench_with_input(BenchmarkId::from_parameter(n), &queue, |b, queue| {
+            b.iter(|| black_box(queue).stretch(0, Some(200)))
+        });
+    }
+}
+
 /// One look of the window at the queue, every half second while it is open:
 /// the daemon's answer, its first 200 upcoming tracks, written as the socket
 /// carries it, then read back.
@@ -47,7 +58,7 @@ fn details(c: &mut Criterion) {
     let mut group = c.benchmark_group("queue/details");
     for n in SIZES {
         let queue = queue_of(n);
-        let resolved: Vec<Track> = queue.upcoming.iter().take(200).cloned().collect();
+        let resolved: Vec<Track> = queue.upcoming().iter().take(200).cloned().collect();
         group.bench_with_input(BenchmarkId::from_parameter(n), &n, |b, _| {
             b.iter_batched_ref(
                 || queue_of(n),
@@ -94,5 +105,5 @@ fn replace(c: &mut Criterion) {
     }
 }
 
-criterion_group!(benches, snapshot, details, downloads, replace);
+criterion_group!(benches, stretch, snapshot, details, downloads, replace);
 criterion_main!(benches);

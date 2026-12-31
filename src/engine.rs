@@ -169,7 +169,7 @@ impl Engine {
     /// when another takes its place or the player stops. A track still
     /// downloading is not heard yet.
     fn listen(&mut self) {
-        let heard = self.queue.current.clone().filter(|t| !t.downloading && self.state != State::Stopped);
+        let heard = self.queue.current().filter(|t| !t.downloading && self.state != State::Stopped).cloned();
         if self.listening.as_ref().is_some_and(|l| heard.as_ref().is_none_or(|t| t.uri != l.track.uri)) {
             self.finish_listening();
         }
@@ -216,7 +216,7 @@ impl Engine {
             Mode::Append => self.queue.append(tracks),
         }
         // Adding to a stopped player starts it.
-        if mode != Mode::Replace && self.queue.current.is_none() {
+        if mode != Mode::Replace && self.queue.current().is_none() {
             self.play_next();
         }
         Ok(())
@@ -241,7 +241,7 @@ impl Engine {
                     deck.set_volume(self.volume);
                 }
             }
-            Request::Seek { .. } if self.queue.current.as_ref().is_some_and(|t| t.downloading) => {
+            Request::Seek { .. } if self.queue.current().is_some_and(|t| t.downloading) => {
                 bail!("the track is still downloading")
             }
             Request::Seek { position_ms } => match self.deck() {
@@ -261,24 +261,24 @@ impl Engine {
     }
 
     pub fn status(&self) -> Status {
-        let position_ms = match self.queue.current.as_ref().map(|t| t.source) {
+        let position_ms = match self.queue.current().map(|t| t.source) {
             Some(Source::Spotify) => self.spotify_deck.as_ref().map_or(0, |d| d.position_ms()),
             Some(_) => self.files.position_ms(),
             None => 0,
         };
         Status {
             state: self.state,
-            track: self.queue.current.clone(),
+            track: self.queue.current().cloned(),
             position_ms,
             volume: self.volume,
-            queue_len: self.queue.upcoming.len(),
+            queue_len: self.queue.upcoming().len(),
             error: self.error.clone(),
         }
     }
 
     /// The deck playing the current track.
     fn deck(&mut self) -> Option<&mut dyn Deck> {
-        match self.queue.current.as_ref()?.source {
+        match self.queue.current()?.source {
             Source::Spotify => self.spotify_deck.as_mut().map(|d| d as &mut dyn Deck),
             _ => Some(self.files.as_mut()),
         }
@@ -319,7 +319,7 @@ impl Engine {
     /// Restarts the track, or goes back one when it has only just begun,
     /// as Spotify does.
     fn previous(&mut self) {
-        let restart = self.queue.current.is_some()
+        let restart = self.queue.current().is_some()
             && (self.status().position_ms > RESTART_WINDOW_MS || self.queue.history.is_empty());
         if restart {
             if let Some(deck) = self.deck()
@@ -434,7 +434,7 @@ impl Engine {
 
     fn session_ready(&mut self, result: Result<(), String>) {
         self.connecting = false;
-        let Some(track) = self.queue.current.clone().filter(|t| t.source == Source::Spotify) else {
+        let Some(track) = self.queue.current().filter(|t| t.source == Source::Spotify).cloned() else {
             return;
         };
         if self.spotify_deck.is_some() || self.state == State::Stopped {
@@ -488,7 +488,7 @@ impl Engine {
 
     fn fetched(&mut self, key: &str, result: Result<Track, String>) {
         self.fetching.remove(key);
-        let current = self.queue.current.as_ref().is_some_and(|t| t.downloading && t.uri == key);
+        let current = self.queue.current().is_some_and(|t| t.downloading && t.uri == key);
         match result {
             Ok(track) => {
                 self.queue.downloaded(key, &track);
@@ -524,11 +524,11 @@ impl Engine {
         if let Some(deck) = &mut self.spotify_deck {
             deck.observe(&event);
         }
-        let current = self.queue.current.as_ref().filter(|t| t.source == Source::Spotify).map(|t| t.uri.clone());
+        let current = self.queue.current().filter(|t| t.source == Source::Spotify).map(|t| t.uri.clone());
         match &event {
             PlayerEvent::TrackChanged { audio_item } => {
                 if let UniqueFields::Track { artists, album, .. } = &audio_item.unique_fields
-                    && let Some(mut track) = self.queue.current.clone().filter(|t| t.uri == audio_item.uri)
+                    && let Some(mut track) = self.queue.current().filter(|t| t.uri == audio_item.uri).cloned()
                 {
                     track.title = audio_item.name.clone();
                     track.artist = artists.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ");
@@ -540,7 +540,7 @@ impl Engine {
                 }
             }
             PlayerEvent::TimeToPreloadNextTrack { .. } => {
-                let next = self.queue.upcoming.front().filter(|t| t.source == Source::Spotify);
+                let next = self.queue.upcoming().front().filter(|t| t.source == Source::Spotify);
                 if let (Some(deck), Some(next)) = (&self.spotify_deck, next) {
                     deck.preload(&next.uri);
                 }
