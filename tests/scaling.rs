@@ -122,7 +122,7 @@ const CASES: &[Case] = &[
         growth: Growth::Linear,
         budget: ms(500),
         time: |n| {
-            let resolved: Vec<Track> = queue_of(n).upcoming.iter().take(200).cloned().collect();
+            let resolved: Vec<Track> = queue_of(n).upcoming().iter().take(200).cloned().collect();
             least(
                 || queue_of(n),
                 |queue| {

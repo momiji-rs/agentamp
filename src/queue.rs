@@ -1,6 +1,7 @@
 //! The play order: the current track, what comes next, and what has played.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::OnceLock;
 
 use serde::Serialize;
 
@@ -26,26 +27,40 @@ pub struct Stretch<'a> {
 
 #[derive(Debug, Default, Serialize)]
 pub struct Queue {
-    pub current: Option<Track>,
-    pub upcoming: VecDeque<Track>,
+    current: Option<Track>,
+    upcoming: VecDeque<Track>,
+    // Cache even an unknown length. Invalidate before changing current or upcoming.
+    #[serde(skip)]
+    length_ms: OnceLock<Option<u64>>,
     #[serde(skip)]
     pub history: VecDeque<Track>,
 }
 
 impl Queue {
+    pub fn current(&self) -> Option<&Track> {
+        self.current.as_ref()
+    }
+
+    pub fn upcoming(&self) -> &VecDeque<Track> {
+        &self.upcoming
+    }
+
     /// Puts `tracks` straight after the current track, in their order.
     pub fn insert_next(&mut self, tracks: Vec<Track>) {
+        self.length_ms.take();
         for track in tracks.into_iter().rev() {
             self.upcoming.push_front(track);
         }
     }
 
     pub fn append(&mut self, tracks: Vec<Track>) {
+        self.length_ms.take();
         self.upcoming.extend(tracks);
     }
 
     /// Moves to the next track, keeping the finished one in the history.
     pub fn advance(&mut self) -> Option<Track> {
+        self.length_ms.take();
         if let Some(done) = self.current.take() {
             self.history.push_back(done);
             if self.history.len() > HISTORY {
@@ -59,6 +74,7 @@ impl Queue {
     /// Steps back to the last played track; the current one plays next.
     pub fn back(&mut self) -> Option<Track> {
         let previous = self.history.pop_back()?;
+        self.length_ms.take();
         if let Some(current) = self.current.take() {
             self.upcoming.push_front(current);
         }
@@ -69,18 +85,22 @@ impl Queue {
     /// Ends playback: the current track goes to the history, the rest stays.
     pub fn stop(&mut self) {
         if let Some(done) = self.current.take() {
+            self.length_ms.take();
             self.history.push_back(done);
         }
     }
 
     pub fn clear(&mut self) {
+        self.length_ms.take();
         self.upcoming.clear();
     }
 
     /// `count` upcoming tracks from `offset`, or all of them from there.
     pub fn stretch(&self, offset: usize, count: Option<usize>) -> Stretch<'_> {
-        let lengths = self.current.iter().chain(&self.upcoming).map(|t| t.duration_ms);
-        let length_ms = lengths.map(|ms| (ms > 0).then_some(u64::from(ms))).sum();
+        let length_ms = *self.length_ms.get_or_init(|| {
+            let lengths = self.current.iter().chain(&self.upcoming).map(|t| t.duration_ms);
+            lengths.map(|ms| (ms > 0).then_some(u64::from(ms))).sum()
+        });
         Stretch {
             current: self.current.as_ref(),
             upcoming: self.upcoming.iter().skip(offset).take(count.unwrap_or(usize::MAX)).collect(),
@@ -106,6 +126,7 @@ impl Queue {
     pub fn downloaded(&mut self, key: &str, track: &Track) {
         let waiting = |t: &&mut Track| t.downloading && t.uri == key;
         for slot in self.current.iter_mut().chain(self.upcoming.iter_mut()).chain(self.history.iter_mut()).filter(waiting) {
+            self.length_ms.take();
             *slot = track.clone();
         }
     }
@@ -113,6 +134,7 @@ impl Queue {
     /// Takes out every track waiting for the download `key`, which failed,
     /// and says how many there were.
     pub fn drop_download(&mut self, key: &str) -> usize {
+        self.length_ms.take();
         let waiting = |t: &Track| t.downloading && t.uri == key;
         let before = self.upcoming.len() + self.history.len() + usize::from(self.current.is_some());
         self.upcoming.retain(|t| !waiting(t));
@@ -129,6 +151,7 @@ impl Queue {
         let by_uri: HashMap<(&str, Source), &Track> = resolved.iter().map(|t| ((t.uri.as_str(), t.source), t)).collect();
         for track in self.current.iter_mut().chain(self.upcoming.iter_mut()) {
             let Some(&resolved) = by_uri.get(&(track.uri.as_str(), track.source)) else { continue };
+            self.length_ms.take();
             let link = track.link.take();
             *track = resolved.clone();
             track.link = track.link.take().or(link);
@@ -217,13 +240,53 @@ mod tests {
         assert_eq!((stretch.current.map(|t| t.uri.as_str()), uris, stretch.total), (Some("0"), vec!["3", "4"], 5));
         assert_eq!(q.stretch(0, None).upcoming.len(), 5);
         assert_eq!(q.stretch(9, Some(2)).upcoming.len(), 0);
-        for (i, track) in q.upcoming.iter_mut().enumerate() {
-            track.duration_ms = 1000 * i as u32;
-        }
-        assert_eq!(q.stretch(0, Some(1)).length_ms, None, "one length is unknown");
-        q.upcoming[0].duration_ms = 500;
-        q.current.as_mut().unwrap().duration_ms = 100;
-        assert_eq!(q.stretch(0, Some(1)).length_ms, Some(100 + 500 + 1000 + 2000 + 3000 + 4000));
+    }
+
+    fn timed(name: &str, ms: u32) -> Track {
+        Track { duration_ms: ms, ..t(name) }
+    }
+
+    #[test]
+    fn length_counts_current_and_all_pages_but_not_history() {
+        let mut q = Queue::default();
+        let length = |q: &Queue| q.stretch(1, Some(1)).length_ms;
+        assert_eq!(length(&q), Some(0));
+        q.append(vec![timed("a", 100), timed("b", 200), timed("c", 300)]);
+        assert_eq!(length(&q), Some(600));
+        q.advance();
+        assert_eq!(length(&q), Some(600));
+        assert_eq!(q.stretch(99, Some(0)).length_ms, Some(600));
+        q.insert_next(vec![timed("x", 50)]);
+        assert_eq!(length(&q), Some(650));
+        q.advance();
+        assert_eq!(length(&q), Some(550));
+        q.back();
+        assert_eq!(length(&q), Some(650));
+        q.clear();
+        assert_eq!(length(&q), Some(100));
+        q.stop();
+        assert_eq!(length(&q), Some(0));
+    }
+
+    #[test]
+    fn length_follows_metadata_and_downloads() {
+        let mut q = Queue::default();
+        let length = |q: &Queue| q.stretch(0, Some(1)).length_ms;
+        replace(&mut q, vec![timed("a", 100), timed("b", 200), t("c")]);
+        assert_eq!(length(&q), None, "an unknown length outside the page counts");
+        assert_eq!(q.length_ms.get(), Some(&None));
+        q.update(&[timed("c", 300)]);
+        assert_eq!(length(&q), Some(600));
+        q.update(&[timed("a", 150)]);
+        assert_eq!(length(&q), Some(650));
+        q.append(vec![waiting("ytsearch1:x"), waiting("ytsearch1:x")]);
+        assert_eq!(length(&q), None);
+        q.downloaded("ytsearch1:x", &timed("x", 50));
+        assert_eq!(length(&q), Some(750));
+        q.insert_next(vec![waiting("ytsearch1:y")]);
+        assert_eq!(length(&q), None);
+        q.drop_download("ytsearch1:y");
+        assert_eq!(length(&q), Some(750));
     }
 
     #[test]
